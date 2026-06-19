@@ -1,0 +1,4 @@
+mpi4py==4.1.2
+pandas==3.0.3
+pyarrow==24.0.0
+tqdm==4.67.3

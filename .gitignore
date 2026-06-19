@@ -1,0 +1,6 @@
+.DS_store
+__pycache__
+.vscode
+configs
+marconi100
+year_month=20-08
