@@ -46,6 +46,58 @@ class LazyMetricStore:
             return {"job_id": job_id, "value": res}
         return res
 
+def filter_exclusive_jobs(
+    jobs_df: pd.DataFrame,
+    job_id_field: str,
+    job_start_time_field: str,
+    job_end_time_field: str,
+    job_nodes_field: str,
+) -> pd.DataFrame:
+    """
+    Filter to only jobs that ran exclusively on their allocated nodes.
+
+    A job ran exclusively if no other job was running concurrently on any
+    of the nodes allocated to it during its runtime.
+
+    Uses a sweep-line scan per node: O(n log n) from sorting, then O(n)
+    per-node. Memory overhead is one exploded intermediate DataFrame.
+    """
+    # Explode nodes so each (node, job_id) is one row
+    per_node = jobs_df.explode(job_nodes_field).reset_index(drop=True)
+
+    # Sort by node then start time → sweep-line order
+    per_node = per_node.sort_values([job_nodes_field, job_start_time_field])
+
+    # Forward scan: for each job, the latest end time among all earlier jobs
+    # on the same node. If this job started before that, it overlaps.
+    per_node['_max_end_prior'] = (
+        per_node.groupby(job_nodes_field)[job_end_time_field]
+        .cummax()
+        .shift(1)
+    )
+    overlaps_prev = per_node[job_start_time_field] < per_node['_max_end_prior']
+
+    # Backward scan: if the next job on this node starts before this one
+    # ends, they overlap.
+    per_node['_next_start'] = (
+        per_node.groupby(job_nodes_field)[job_start_time_field]
+        .shift(-1)
+    )
+    overlaps_next = per_node['_next_start'] < per_node[job_end_time_field]
+
+    # Non-exclusive = overlap found on *any* of the job's nodes
+    per_node['_overlap'] = overlaps_prev | overlaps_next
+    non_exclusive_ids = per_node.loc[per_node['_overlap'], job_id_field].unique()
+
+    exclusive_count = len(jobs_df) - len(non_exclusive_ids)
+    print(
+        f"Filtered to {exclusive_count} exclusive jobs "
+        f"(removed {len(non_exclusive_ids)} non-exclusive)"
+    )
+
+    return jobs_df[~jobs_df[job_id_field].isin(non_exclusive_ids)]
+
+
 def load_config(config_path: str) -> dict:
     """Load unified configuration from JSON file."""
     with open(config_path, 'r') as f:
@@ -123,6 +175,15 @@ if __name__ == "__main__":
     # Filter jobs with correct list of nodes
     jobs_df = jobs_df[jobs_df[job_nodes_field].apply(len) > 0]
     jobs_df = jobs_df.sort_values(job_end_time_field)
+
+    if filter_exclusive:
+        jobs_df = filter_exclusive_jobs(
+            jobs_df,
+            job_id_field,
+            job_start_time_field,
+            job_end_time_field,
+            job_nodes_field,
+        )
 
     print(f"Loaded {len(jobs_df)} jobs")
 
